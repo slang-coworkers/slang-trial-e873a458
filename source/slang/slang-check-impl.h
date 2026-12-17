@@ -3959,6 +3959,18 @@ public:
 
     Expr* ResolveInvoke(InvokeExpr* expr);
 
+    /// Try to re-interpret an operator expression (`left + right`, `-x`, `x++`)
+    /// as a call to a non-`static` operator declared as a *member* of the
+    /// first operand's type — most importantly one declared inside a (possibly
+    /// constrained generic) `extension`, which is invisible to ordinary scope
+    /// lookup and reachable only through its target type.
+    ///
+    /// Returns null when the operand type has no such member operator (the
+    /// caller should keep the diagnostics of the failed free-operator path);
+    /// otherwise the checked expression, whose own diagnostics (if any) were
+    /// already reported.
+    Expr* tryResolveOperatorAsMemberCall(InvokeExpr* expr);
+
     void AddGenericOverloadCandidate(LookupResultItem baseItem, OverloadResolveContext& context);
 
     void AddGenericOverloadCandidates(Expr* baseExpr, OverloadResolveContext& context);
