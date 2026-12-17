@@ -5077,6 +5077,105 @@ Expr* SemanticsExprVisitor::visitBuiltinOperatorExpr(BuiltinOperatorExpr* expr)
     return expr;
 }
 
+// Re-emit diagnostics captured by an operator-expression checking attempt
+// (see `visitInvokeExpr`) to the real sink. The captured text already carries
+// each message's formatted severity, so it is passed through verbatim; the
+// `Severity` argument only keeps the real sink's error count honest.
+static void _flushCapturedOperatorDiags(DiagnosticSink* capturedDiags, DiagnosticSink* sink)
+{
+    ComPtr<ISlangBlob> blob;
+    if (SLANG_SUCCEEDED(capturedDiags->getBlobIfNeeded(blob.writeRef())) && blob)
+    {
+        sink->diagnoseRaw(
+            capturedDiags->getErrorCount() > 0 ? Severity::Error : Severity::Warning,
+            static_cast<char const*>(blob->getBufferPointer()));
+    }
+}
+
+Expr* SemanticsVisitor::tryResolveOperatorAsMemberCall(InvokeExpr* expr)
+{
+    // Consider this user code:
+    //
+    //     struct Box<T> { T value; }
+    //     extension<T : IAdd> Box<T>
+    //     {
+    //         Box<T> operator+(Box<T> other) { ... }
+    //     }
+    //     Box<float> left = {1.0f};
+    //     Box<float> right = {2.0f};
+    //     Box<float> result = left + right;
+    //
+    // The `operator+` here is a member of the extension's target type, not a
+    // free name in scope, so the ordinary operator path — which only looks
+    // the operator name up through the scope chain — cannot see it. The
+    // member-call machinery can: looking `+` up in `Box<float>` finds the
+    // extension member through the extension facet that `applyExtensionToType`
+    // built for the type, with `T` solved to `float` and the `T : IAdd`
+    // witness already checked, exactly like the method call `left.plus(right)`
+    // resolves. So we rebuild the operator expression as that member call —
+    // the first operand becomes the implicit `this` receiver and the remaining
+    // operands become the arguments — and re-run the ordinary member-call
+    // checking, which owns every rule such a call must satisfy (arity,
+    // constraint solving, coercion, fixity, mutability of `this`).
+
+    // The operator name comes from the original (unchecked) callee: after the
+    // free path failed, the checked callee may be an error expression or a
+    // partially reconstructed candidate.
+    Name* opName = nullptr;
+    {
+        Expr* nameExpr =
+            expr->originalFunctionExpr ? expr->originalFunctionExpr : expr->functionExpr;
+        if (auto varExpr = as<VarExpr>(nameExpr))
+            opName = varExpr->name;
+        else if (auto overloadedExpr = as<OverloadedExpr>(nameExpr))
+            opName = overloadedExpr->name;
+    }
+    if (!opName)
+        return nullptr;
+
+    // A member operator call takes the first operand as its implicit `this`
+    // receiver; without an operand there is no type to look up in.
+    if (expr->arguments.getCount() == 0)
+        return nullptr;
+    Expr* receiverExpr = expr->arguments[0];
+    if (!receiverExpr->type.type || as<ErrorType>(receiverExpr->type.type))
+        return nullptr;
+
+    LookupResult memberLookup = lookUpMember(
+        m_astBuilder,
+        this,
+        opName,
+        receiverExpr->type.type,
+        m_outerScope,
+        LookupMask::Default,
+        LookupOptions::None);
+
+    // Only non-`static` member operators can take the first operand as their
+    // implicit `this` receiver. A `static` member operator is invoked through
+    // the type, not a value, so the first operand cannot stand in for it; it
+    // keeps requiring the free-function spelling.
+    LookupResult memberOperators;
+    for (auto item : memberLookup)
+    {
+        Decl* decl = item.declRef.getDecl();
+        while (auto genericDecl = as<GenericDecl>(decl))
+            decl = genericDecl->inner;
+        if (!as<CallableDecl>(decl) || isEffectivelyStatic(decl))
+            continue;
+        AddToLookupResult(memberOperators, item);
+    }
+    memberOperators = filterLookupResultByVisibility(memberOperators);
+    if (!memberOperators.isValid())
+        return nullptr;
+
+    // Rebuild the expression as a member call: the lookup breadcrumbs carry
+    // the receiver, so `left + right` from here on reads as `left."+"(right)`.
+    expr->functionExpr =
+        createLookupResultExpr(opName, memberOperators, receiverExpr, expr->loc, expr);
+    expr->arguments.removeAt(0);
+    return CheckInvokeExprWithCheckedOperands(expr);
+}
+
 Expr* SemanticsExprVisitor::visitInvokeExpr(InvokeExpr* expr)
 {
     // check the base expression first
@@ -5136,7 +5235,29 @@ Expr* SemanticsExprVisitor::visitInvokeExpr(InvokeExpr* expr)
         }
     }
 
-    expr->functionExpr = CheckTerm(expr->functionExpr);
+    // An operator expression (`left + right`, `-x`, `x++`) can name a free
+    // operator found by ordinary scope lookup, but it can also name an
+    // operator declared as a *member* of the first operand's type — most
+    // importantly one declared inside a (possibly constrained generic)
+    // `extension`, which is invisible to plain name lookup and reachable only
+    // through its target type. Check the free spelling first with its
+    // diagnostics captured, so that if no free operator applies we can retry
+    // as a member call without having already reported an error.
+    bool const isOperatorExpr =
+        as<InfixExpr>(expr) || as<PrefixExpr>(expr) || as<PostfixExpr>(expr);
+    DiagnosticSink capturedOperatorDiags(
+        getSourceManager(),
+        getSink()->getSourceLocationLexer(),
+        getSink());
+    if (isOperatorExpr)
+    {
+        expr->functionExpr =
+            SemanticsVisitor(withSink(&capturedOperatorDiags)).CheckTerm(expr->functionExpr);
+    }
+    else
+    {
+        expr->functionExpr = CheckTerm(expr->functionExpr);
+    }
 
     if (auto baseType = as<DeclRefType>(expr->functionExpr->type))
     {
@@ -5190,7 +5311,41 @@ Expr* SemanticsExprVisitor::visitInvokeExpr(InvokeExpr* expr)
         }
     }
 
-    auto checkedExpr = CheckInvokeExprWithCheckedOperands(expr);
+    Expr* checkedExpr = nullptr;
+    if (isOperatorExpr)
+    {
+        checkedExpr = SemanticsVisitor(withSink(&capturedOperatorDiags))
+                          .CheckInvokeExprWithCheckedOperands(expr);
+        if (IsErrorExpr(checkedExpr))
+        {
+            // No free operator was applicable. Retry the operator as a call
+            // to a member operator of the first operand — the only spelling
+            // that can see an operator declared in an `extension`.
+            Expr* memberExpr = tryResolveOperatorAsMemberCall(expr);
+            if (memberExpr)
+            {
+                // Member operators were found; their own diagnostics (if any)
+                // were already reported, and the captured free-path
+                // diagnostics are superseded.
+                checkedExpr = memberExpr;
+            }
+            else
+            {
+                // No member operator exists either, so report what the free
+                // path diagnosed, as before.
+                _flushCapturedOperatorDiags(&capturedOperatorDiags, getSink());
+            }
+        }
+        else
+        {
+            // A free operator resolved; re-emit any captured warnings/notes.
+            _flushCapturedOperatorDiags(&capturedOperatorDiags, getSink());
+        }
+    }
+    else
+    {
+        checkedExpr = CheckInvokeExprWithCheckedOperands(expr);
+    }
 
     // Perform additional validation for known built-in functions.
     maybeCheckKnownBuiltinInvocation(checkedExpr);
